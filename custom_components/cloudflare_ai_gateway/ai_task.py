@@ -155,7 +155,7 @@ class CloudflareAIGatewayImageTaskEntity(
         height = int(subentry_data.get(CONF_IMAGE_HEIGHT, DEFAULT_IMAGE_HEIGHT))
         steps = int(subentry_data.get(CONF_IMAGE_STEPS, DEFAULT_IMAGE_STEPS))
 
-        url = f"https://gateway.ai.cloudflare.com/v1/{account_id}/{gateway_id}/workers-ai/{model}"
+        url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{model}"
 
         LOGGER.debug(
             "Generating image: model=%s, %dx%d, %d steps, prompt='%s'",
@@ -175,11 +175,10 @@ class CloudflareAIGatewayImageTaskEntity(
         try:
             response = await client.post(
                 url,
-                # Workers AI via gateway requires both headers:
-                # cf-aig-authorization for gateway auth, Authorization for provider auth
+                # Route Workers AI REST API calls through AI Gateway via cf-aig-gateway-id
                 headers={
-                    "cf-aig-authorization": f"Bearer {cf_api_token}",
                     "Authorization": f"Bearer {cf_api_token}",
+                    "cf-aig-gateway-id": gateway_id,
                 },
                 json={
                     "prompt": task.instructions,

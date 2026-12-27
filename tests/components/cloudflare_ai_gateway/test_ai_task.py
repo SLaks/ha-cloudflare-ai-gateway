@@ -479,7 +479,9 @@ async def test_generate_image(
 
     # Verify the API was called with correct params
     call_args = mock_http.post.call_args
-    assert "workers-ai" in call_args[0][0]
+    assert "/ai/run/" in call_args[0][0]
+    assert call_args[1]["headers"]["Authorization"] == "Bearer test-cf-token"
+    assert call_args[1]["headers"]["cf-aig-gateway-id"] == "test-gateway"
     assert call_args[1]["json"]["prompt"] == "A cat"
 
 
