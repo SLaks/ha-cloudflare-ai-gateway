@@ -10,8 +10,6 @@ from typing import TYPE_CHECKING, Any
 
 import openai
 from openai.types.chat import ChatCompletionMessageParam
-import voluptuous as vol
-from voluptuous_openapi import convert
 
 from homeassistant.components import conversation
 from homeassistant.config_entries import ConfigSubentry
@@ -47,6 +45,14 @@ from .const import (
 if TYPE_CHECKING:
     from . import CloudflareAIGatewayConfigEntry
 
+try:
+    # Home Assistant 2026.10+ moved schemas to probatio; its custom serializers
+    # (llm.selector_serializer, API custom_serializer) return probatio's
+    # UNSUPPORTED sentinel, which voluptuous_openapi does not recognise.
+    from probatio import to_openapi as _convert_schema
+except ImportError:  # Home Assistant < 2026.10
+    from voluptuous_openapi import convert as _convert_schema
+
 # Max number of back and forth with the LLM to generate a response
 MAX_TOOL_ITERATIONS = 10
 
@@ -58,7 +64,7 @@ def _format_tool(tool: llm.Tool, custom_serializer: Callable[[Any], Any] | None)
         "function": {
             "name": tool.name,
             "description": tool.description,
-            "parameters": convert(tool.parameters, custom_serializer=custom_serializer),
+            "parameters": _convert_schema(tool.parameters, custom_serializer=custom_serializer),
         },
     }
 
@@ -287,7 +293,7 @@ class CloudflareAIGatewayBaseLLMEntity(Entity):
     async def _async_handle_chat_log(
         self,
         chat_log: conversation.ChatLog,
-        structure: vol.Schema | None = None,
+        structure: Any | None = None,
     ) -> None:
         """Generate an answer for the chat log."""
         options = self.subentry.data
@@ -308,7 +314,7 @@ class CloudflareAIGatewayBaseLLMEntity(Entity):
 
         if structure:
             custom_serializer = chat_log.llm_api.custom_serializer if chat_log.llm_api else llm.selector_serializer
-            schema = convert(structure, custom_serializer=custom_serializer)
+            schema = _convert_schema(structure, custom_serializer=custom_serializer)
             _add_additional_properties_false(schema)
             model_args["response_format"] = {
                 "type": "json_schema",
