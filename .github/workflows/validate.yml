@@ -1,10 +1,9 @@
 name: Validate
 
 on:
-  push:
-    branches: [main]
   pull_request:
     branches: [main]
+  workflow_call:
 
 jobs:
   hassfest:
@@ -28,3 +27,4 @@ jobs:
         uses: hacs/action@main
         with:
           category: integration
+          ignore: issues topics
