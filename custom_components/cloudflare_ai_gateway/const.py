@@ -151,3 +151,7 @@ FIXED_STEP_IMAGE_MODELS = frozenset(
         "@cf/black-forest-labs/flux-2-klein-9b",
     }
 )
+
+# FLUX.2 multi-reference image input limits on Cloudflare Workers AI
+MAX_FLUX2_INPUT_IMAGES = 4
+MAX_FLUX2_INPUT_IMAGE_SIZE = 512

@@ -1,10 +1,12 @@
 """Tests for the Cloudflare AI Gateway AI Task entities."""
 
 import base64
+import io
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
+from PIL import Image
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 import voluptuous as vol
@@ -839,3 +841,244 @@ async def test_generate_image_flux2_sends_multipart_and_detects_jpeg(
         "width": (None, "1024"),
         "height": (None, "1024"),
     }
+
+
+async def _setup_image_model_entry(hass: HomeAssistant, model: str) -> str:
+    """Set up a single image-task subentry for testing and return its entity_id."""
+    entry = MockConfigEntry(
+        title="Cloudflare AI Gateway",
+        domain=DOMAIN,
+        data={
+            CONF_ACCOUNT_ID: "test-account-id",
+            CONF_GATEWAY_ID: "test-gateway",
+            CONF_CF_API_TOKEN: "test-cf-token",
+        },
+        subentries_data=[
+            ConfigSubentryData(
+                data={
+                    CONF_IMAGE_MODEL: model,
+                    CONF_IMAGE_WIDTH: 1024,
+                    CONF_IMAGE_HEIGHT: 1024,
+                    CONF_IMAGE_STEPS: 20,
+                },
+                subentry_type=SUBENTRY_TYPE_AI_TASK_IMAGE,
+                title="Test Image Model",
+                unique_id=None,
+            ),
+        ],
+    )
+    entry.add_to_hass(hass)
+
+    cf_response = MagicMock()
+    cf_response.status_code = 200
+    cf_response.json.return_value = {"success": True, "result": {"status": "active"}}
+
+    with (
+        patch("custom_components.cloudflare_ai_gateway.get_async_client") as mock_get_client,
+        patch("custom_components.cloudflare_ai_gateway.validate_model", new_callable=AsyncMock),
+        patch("custom_components.cloudflare_ai_gateway.coordinator.get_async_client") as mock_gql_client,
+    ):
+        mock_http = AsyncMock()
+        mock_get_client.return_value = mock_http
+        mock_http.get.return_value = cf_response
+
+        mock_gql_http = AsyncMock()
+        mock_gql_client.return_value = mock_gql_http
+        mock_gql_http.post.side_effect = httpx.TimeoutException("mock")
+
+        await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+    entity_ids = hass.states.async_entity_ids("ai_task")
+    return next(eid for eid in entity_ids if eid != "ai_task.home_assistant")
+
+
+@pytest.mark.parametrize(
+    ("model", "expects_attachments"),
+    [
+        ("@cf/black-forest-labs/flux-1-schnell", False),
+        ("@cf/leonardo/lucid-origin", False),
+        ("@cf/black-forest-labs/flux-2-klein-4b", True),
+        ("@cf/black-forest-labs/flux-2-klein-9b", True),
+        ("@cf/black-forest-labs/flux-2-dev", True),
+    ],
+)
+async def test_image_task_attachment_feature_flag_by_model(
+    hass: HomeAssistant,
+    model: str,
+    expects_attachments: bool,
+) -> None:
+    """Test SUPPORT_ATTACHMENTS is enabled only for FLUX.2 image models."""
+    entity_id = await _setup_image_model_entry(hass, model)
+    entity = hass.data[ai_task.const.DATA_COMPONENT].get_entity(entity_id)
+    assert (ai_task.AITaskEntityFeature.SUPPORT_ATTACHMENTS in entity.supported_features) is expects_attachments
+
+
+def test_build_image_request_kwargs_flux2_with_input_images() -> None:
+    """Test FLUX.2 multipart kwargs include input_image_0..N binary file parts."""
+    images = [
+        ("ref0.png", b"\x89PNG\r\n\x1a\nref0", "image/png"),
+        ("ref1.jpg", b"\xff\xd8\xff\xe0ref1", "image/jpeg"),
+    ]
+    kwargs = _build_image_request_kwargs(
+        "@cf/black-forest-labs/flux-2-dev",
+        "Match style of input_image_0",
+        1024,
+        1024,
+        20,
+        input_images=images,
+    )
+    assert kwargs == {
+        "files": {
+            "prompt": (None, "Match style of input_image_0"),
+            "width": (None, "1024"),
+            "height": (None, "1024"),
+            "steps": (None, "20"),
+            "input_image_0": ("ref0.png", b"\x89PNG\r\n\x1a\nref0", "image/png"),
+            "input_image_1": ("ref1.jpg", b"\xff\xd8\xff\xe0ref1", "image/jpeg"),
+        }
+    }
+    request = httpx.Request("POST", "https://example.com/ai/run", **kwargs)
+    assert request.headers["content-type"].startswith("multipart/form-data; boundary=")
+    body = request.read()
+    assert b'name="input_image_0"; filename="ref0.png"' in body
+    assert b'name="input_image_1"; filename="ref1.jpg"' in body
+
+
+async def test_generate_image_flux2_with_attachments_downscales_large_images(
+    hass: HomeAssistant,
+    tmp_path: Path,
+) -> None:
+    """Test FLUX.2 image generation sends attachments as input_image_0..N and downscales >512px images."""
+    entity_id = await _setup_image_model_entry(hass, "@cf/black-forest-labs/flux-2-dev")
+
+    large_png = tmp_path / "large_style.png"
+    Image.new("RGBA", (1024, 768), (66, 165, 245, 255)).save(large_png, format="PNG")
+
+    large_jpg = tmp_path / "large_photo.jpg"
+    Image.new("RGB", (800, 600), (239, 83, 80)).save(large_jpg, format="JPEG")
+
+    small_png = tmp_path / "small_icon.png"
+    Image.new("RGB", (256, 256), (76, 175, 80)).save(small_png, format="PNG")
+    small_png_bytes = small_png.read_bytes()
+
+    resolved_media = iter(
+        [
+            PlayMedia(url=str(large_png), mime_type="image/png", path=large_png),
+            PlayMedia(url=str(large_jpg), mime_type="image/jpeg", path=large_jpg),
+            PlayMedia(url=str(small_png), mime_type="image/png", path=small_png),
+        ]
+    )
+
+    fake_out = b"\x89PNG\r\n\x1a\n" + b"\x00" * 50
+    mock_response = MagicMock()
+    mock_response.json.return_value = {"result": {"image": base64.b64encode(fake_out).decode()}}
+    mock_response.raise_for_status = MagicMock()
+
+    with (
+        patch(
+            "homeassistant.components.ai_task.task.media_source.async_resolve_media",
+            side_effect=lambda *a, **kw: next(resolved_media),
+        ),
+        patch("custom_components.cloudflare_ai_gateway.ai_task.get_async_client") as mock_get_client,
+    ):
+        mock_http = AsyncMock()
+        mock_get_client.return_value = mock_http
+        mock_http.post.return_value = mock_response
+
+        result = await ai_task.async_generate_image(
+            hass,
+            task_name="styled_todo_icon",
+            entity_id=entity_id,
+            instructions="Paper quilling icon in the style of input_image_0",
+            attachments=[
+                {"media_content_id": f"media-source://media/{large_png}"},
+                {"media_content_id": f"media-source://media/{large_jpg}"},
+                {"media_content_id": f"media-source://media/{small_png}"},
+            ],
+        )
+
+    assert result["mime_type"] == "image/png"
+    files = mock_http.post.call_args[1]["files"]
+    assert files["prompt"] == (None, "Paper quilling icon in the style of input_image_0")
+
+    name0, bytes0, mime0 = files["input_image_0"]
+    assert name0 == "large_style.png"
+    assert mime0 == "image/png"
+    with Image.open(io.BytesIO(bytes0)) as resized0:
+        assert resized0.size == (512, 384)
+
+    name1, bytes1, mime1 = files["input_image_1"]
+    assert name1 == "large_photo.jpg"
+    assert mime1 == "image/jpeg"
+    with Image.open(io.BytesIO(bytes1)) as resized1:
+        assert resized1.size == (512, 384)
+
+    name2, bytes2, mime2 = files["input_image_2"]
+    assert name2 == "small_icon.png"
+    assert mime2 == "image/png"
+    assert bytes2 == small_png_bytes
+
+
+async def test_generate_image_flux2_rejects_more_than_4_attachments(
+    hass: HomeAssistant,
+    tmp_path: Path,
+) -> None:
+    """Test FLUX.2 image generation rejects more than 4 attachments."""
+    entity_id = await _setup_image_model_entry(hass, "@cf/black-forest-labs/flux-2-klein-4b")
+
+    img_path = tmp_path / "ref.png"
+    img_path.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 20)
+
+    with (
+        patch(
+            "homeassistant.components.ai_task.task.media_source.async_resolve_media",
+            return_value=PlayMedia(url=str(img_path), mime_type="image/png", path=img_path),
+        ),
+        patch("custom_components.cloudflare_ai_gateway.ai_task.get_async_client") as mock_get_client,
+    ):
+        mock_http = AsyncMock()
+        mock_get_client.return_value = mock_http
+
+        with pytest.raises(HomeAssistantError, match="at most 4 image attachments"):
+            await ai_task.async_generate_image(
+                hass,
+                task_name="too_many_refs",
+                entity_id=entity_id,
+                instructions="Too many references",
+                attachments=[{"media_content_id": f"media-source://media/{img_path}"} for _ in range(5)],
+            )
+
+    mock_http.post.assert_not_called()
+
+
+async def test_generate_image_flux2_rejects_non_image_attachment(
+    hass: HomeAssistant,
+    tmp_path: Path,
+) -> None:
+    """Test FLUX.2 image generation rejects non-image attachments."""
+    entity_id = await _setup_image_model_entry(hass, "@cf/black-forest-labs/flux-2-klein-4b")
+
+    pdf_path = tmp_path / "doc.pdf"
+    pdf_path.write_bytes(b"%PDF-1.4")
+
+    with (
+        patch(
+            "homeassistant.components.ai_task.task.media_source.async_resolve_media",
+            return_value=PlayMedia(url=str(pdf_path), mime_type="application/pdf", path=pdf_path),
+        ),
+        patch("custom_components.cloudflare_ai_gateway.ai_task.get_async_client") as mock_get_client,
+    ):
+        mock_http = AsyncMock()
+        mock_get_client.return_value = mock_http
+
+        with pytest.raises(HomeAssistantError, match="only image attachments are supported"):
+            await ai_task.async_generate_image(
+                hass,
+                task_name="bad_mime",
+                entity_id=entity_id,
+                instructions="Wrong type",
+                attachments=[{"media_content_id": f"media-source://media/{pdf_path}"}],
+            )
+
+    mock_http.post.assert_not_called()
