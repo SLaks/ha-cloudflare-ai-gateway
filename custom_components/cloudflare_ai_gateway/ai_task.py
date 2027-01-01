@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
+from collections.abc import Sequence
+import io
 from json import JSONDecodeError
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import httpx
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 from homeassistant.components import ai_task, conversation
 from homeassistant.core import HomeAssistant
@@ -32,6 +37,8 @@ from .const import (
     FIXED_STEP_IMAGE_MODELS,
     FLUX2_MULTIPART_IMAGE_MODELS,
     LOGGER,
+    MAX_FLUX2_INPUT_IMAGE_SIZE,
+    MAX_FLUX2_INPUT_IMAGES,
     SUBENTRY_TYPE_AI_TASK_DATA,
     SUBENTRY_TYPE_AI_TASK_IMAGE,
     today_local_date,
@@ -112,22 +119,57 @@ class CloudflareAIGatewayDataTaskEntity(
         )
 
 
+def is_flux2_image_model(model: str) -> bool:
+    """Return True if the Workers AI image model uses the FLUX.2 multipart API."""
+    return model in FLUX2_MULTIPART_IMAGE_MODELS or model.startswith("@cf/black-forest-labs/flux-2-")
+
+
+def _prepare_flux2_input_image(path: Path, mime_type: str) -> tuple[str, bytes, str]:
+    """Read an image attachment and downscale to fit within 512x512 if needed."""
+    data = path.read_bytes()
+    try:
+        with Image.open(io.BytesIO(data)) as raw_img:
+            if raw_img.width <= MAX_FLUX2_INPUT_IMAGE_SIZE and raw_img.height <= MAX_FLUX2_INPUT_IMAGE_SIZE:
+                return (path.name, data, mime_type)
+
+            img = ImageOps.exif_transpose(raw_img)
+            img.thumbnail(
+                (MAX_FLUX2_INPUT_IMAGE_SIZE, MAX_FLUX2_INPUT_IMAGE_SIZE),
+                Image.Resampling.LANCZOS,
+            )
+            buf = io.BytesIO()
+            has_alpha = img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info)
+            if mime_type == "image/webp":
+                img.save(buf, format="WEBP", quality=90)
+                return (f"{path.stem}.webp", buf.getvalue(), "image/webp")
+            if has_alpha or mime_type == "image/png":
+                img.save(buf, format="PNG")
+                return (f"{path.stem}.png", buf.getvalue(), "image/png")
+            img.convert("RGB").save(buf, format="JPEG", quality=90)
+            return (f"{path.stem}.jpg", buf.getvalue(), "image/jpeg")
+    except (UnidentifiedImageError, OSError):
+        return (path.name, data, mime_type)
+
+
 def _build_image_request_kwargs(
     model: str,
     prompt: str,
     width: int,
     height: int,
     steps: int,
+    input_images: Sequence[tuple[str, bytes, str]] | None = None,
 ) -> dict[str, Any]:
     """Build httpx.AsyncClient.post kwargs for a Workers AI image model."""
-    if model in FLUX2_MULTIPART_IMAGE_MODELS or model.startswith("@cf/black-forest-labs/flux-2-"):
-        fields: dict[str, tuple[None, str]] = {
+    if is_flux2_image_model(model):
+        fields: dict[str, tuple[None, str] | tuple[str, bytes, str]] = {
             "prompt": (None, prompt),
             "width": (None, str(width)),
             "height": (None, str(height)),
         }
         if model not in FIXED_STEP_IMAGE_MODELS:
             fields["steps"] = (None, str(steps))
+        for idx, (filename, image_bytes, mime_type) in enumerate(input_images or ()):
+            fields[f"input_image_{idx}"] = (filename, image_bytes, mime_type)
         return {"files": fields}
 
     payload: dict[str, Any] = {
@@ -160,6 +202,9 @@ class CloudflareAIGatewayImageTaskEntity(
         self.subentry = subentry
         self._attr_unique_id = subentry.subentry_id
         model = subentry.data.get(CONF_IMAGE_MODEL, DEFAULT_IMAGE_MODEL)
+        self._attr_supported_features = ai_task.AITaskEntityFeature.GENERATE_IMAGE
+        if is_flux2_image_model(model):
+            self._attr_supported_features |= ai_task.AITaskEntityFeature.SUPPORT_ATTACHMENTS
         self._attr_device_info = dr.DeviceInfo(
             identifiers={(DOMAIN, subentry.subentry_id)},
             name=subentry.title,
@@ -186,14 +231,41 @@ class CloudflareAIGatewayImageTaskEntity(
         height = int(subentry_data.get(CONF_IMAGE_HEIGHT, DEFAULT_IMAGE_HEIGHT))
         steps = int(subentry_data.get(CONF_IMAGE_STEPS, DEFAULT_IMAGE_STEPS))
 
+        input_images: list[tuple[str, bytes, str]] = []
+        if task.attachments:
+            if not is_flux2_image_model(model):
+                raise HomeAssistantError(f"Model '{model}' does not support image attachments")
+            if len(task.attachments) > MAX_FLUX2_INPUT_IMAGES:
+                raise HomeAssistantError(
+                    f"Model '{model}' supports at most {MAX_FLUX2_INPUT_IMAGES} image attachments "
+                    f"(got {len(task.attachments)})"
+                )
+            for attachment in task.attachments:
+                if not attachment.mime_type.startswith("image/"):
+                    raise HomeAssistantError(
+                        f"Unsupported attachment type '{attachment.mime_type}'; only image attachments are supported"
+                    )
+            try:
+                input_images = list(
+                    await asyncio.gather(
+                        *(
+                            self.hass.async_add_executor_job(_prepare_flux2_input_image, a.path, a.mime_type)
+                            for a in task.attachments
+                        )
+                    )
+                )
+            except OSError as err:
+                raise HomeAssistantError(f"Failed to read image attachment: {err}") from err
+
         url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{model}"
 
         LOGGER.debug(
-            "Generating image: model=%s, %dx%d, %d steps, prompt='%s'",
+            "Generating image: model=%s, %dx%d, %d steps, %d attachments, prompt='%s'",
             model,
             width,
             height,
             steps,
+            len(input_images),
             task.instructions[:100],
         )
 
@@ -210,6 +282,7 @@ class CloudflareAIGatewayImageTaskEntity(
                 width=width,
                 height=height,
                 steps=steps,
+                input_images=input_images,
             )
             response = await client.post(
                 url,
